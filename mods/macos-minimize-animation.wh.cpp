@@ -2,7 +2,7 @@
 // @id              macos-minimize-animation
 // @name            MacOS Minimize Animation
 // @description     Smooth macOS-style genie minimize, restore (open) and optional close animations for every window.
-// @version         3.2.0-perf.2
+// @version         3.2.0-perf.3
 // @author          Abdullah Masood
 // @github          https://github.com/Abdullah-Masood-05
 // @include         *
@@ -435,6 +435,98 @@ std::vector<std::wstring> g_ExcludedPrograms;
 std::atomic<bool> g_unloading{false};
 std::mutex g_WorkerThreadsMutex;
 std::vector<HANDLE> g_WorkerThreads;
+
+// -------------------------------------------------------------------------
+// RESTORE GUARD
+// -------------------------------------------------------------------------
+// A restore hides the real window with a DWM cloak while the genie plays and
+// uncloaks it at the end. On Windows 11 (seen on 26300) the shell can answer that
+// uncloak with an asynchronous ShowWindow(SW_MINIMIZE) from its own process,
+// 2-10 ms later: the window the user just opened drops back into the dock. It
+// comes and goes, hits every app, and needs no animation at all: a bare cloak /
+// uncloak of a restored window is enough.
+//
+// The command runs on the window's own thread, where a WH_CBT hook may refuse it.
+// So the render thread puts a thread-local one on that thread right before the
+// uncloak. It refuses one SW_MINIMIZE, for the restored window only, and is taken
+// off once that happened, once the app minimizes the window itself (title bar
+// button, SC_MINIMIZE from a dock, its own ShowWindow), or once GUARD_SETTLE_MS
+// passed and the thread has pumped since (the command waits in a busy app's queue).
+static const DWORD GUARD_SETTLE_MS = 600;
+static const DWORD GUARD_PUMP_MS = 100;       // the shell has answered by then
+static const DWORD GUARD_MAX_MS = 10000;      // an app that never pumps
+std::mutex g_GuardMutex;                                // a leaf lock
+std::unordered_map<HHOOK, HWND> g_GuardedWindows;       // one entry per restore
+std::atomic<int> g_guardRefused{0};
+
+static LRESULT CALLBACK MacGenieGuardProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HCBT_MINMAX && LOWORD(lParam) == SW_MINIMIZE) {
+        std::lock_guard<std::mutex> lock(g_GuardMutex);
+        for (auto it = g_GuardedWindows.begin(); it != g_GuardedWindows.end(); ++it) {
+            if (it->second != (HWND)wParam) continue;
+            g_GuardedWindows.erase(it);
+            g_guardRefused.fetch_add(1);
+            return 1;
+        }
+    }
+    return CallNextHookEx(NULL, code, wParam, lParam);
+}
+
+// Render thread, right before the uncloak. NULL = no guard (the window is gone or
+// another process's): the restore then ends as it did without one.
+static HHOOK MacGenieGuardBegin(HWND hWnd) {
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(hWnd, &pid);
+    if (!tid || pid != GetCurrentProcessId()) return NULL;
+    // The procedure may still be on the app's stack (in another hook behind
+    // CallNextHookEx) long after the hook is off, so a process that ever used it
+    // keeps this DLL mapped. Wh_ModInit copes with being called again on it.
+    static const bool pinned = [] {
+        HMODULE self;
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN |
+                                      GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                  (LPCWSTR)(void*)MacGenieGuardProc, &self) != 0;
+    }();
+    if (!pinned) return NULL;
+    // Under the lock, so that the procedure can't run before its entry exists.
+    std::lock_guard<std::mutex> lock(g_GuardMutex);
+    HHOOK hook = SetWindowsHookExW(WH_CBT, MacGenieGuardProc, NULL, tid);
+    if (hook) g_GuardedWindows[hook] = hWnd;
+    return hook;
+}
+
+// Render thread, after the animation has let the window go.
+static void MacGenieGuardEnd(HWND hWnd, HHOOK hook, ULONGLONG uncloakedAt) {
+    if (!hook) return;
+    ULONGLONG pumpedAt = 0;
+    while (!g_unloading.load(std::memory_order_relaxed) && IsWindow(hWnd)) {
+        {
+            std::lock_guard<std::mutex> lock(g_GuardMutex);
+            if (!g_GuardedWindows.count(hook)) break;   // used up or lifted
+        }
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG elapsed = now - uncloakedAt;
+        if (elapsed >= GUARD_MAX_MS) break;
+        if (!pumpedAt && elapsed >= GUARD_PUMP_MS) {
+            DWORD_PTR res;
+            if (SendMessageTimeoutW(hWnd, WM_NULL, 0, 0, SMTO_NORMAL, 50, &res)) {
+                pumpedAt = GetTickCount64();
+            }
+        } else if (pumpedAt && elapsed >= GUARD_SETTLE_MS && now - pumpedAt >= GUARD_PUMP_MS) {
+            break;
+        }
+        Sleep(15);
+    }
+    UnhookWindowsHookEx(hook);
+    std::lock_guard<std::mutex> lock(g_GuardMutex);
+    g_GuardedWindows.erase(hook);
+}
+
+// The app itself minimizes the window: let it.
+static void MacGenieGuardLift(HWND hWnd) {
+    std::lock_guard<std::mutex> lock(g_GuardMutex);
+    std::erase_if(g_GuardedWindows, [hWnd](const auto& g) { return g.second == hWnd; });
+}
 
 // Returns false (nothing started) when unloading or CreateThread fails; callers
 // then undo their hide exactly as on any other failed start.
@@ -1233,6 +1325,8 @@ static void ClampGenieCanvas(int& left, int& top, int& right, int& bottom,
 // -------------------------------------------------------------------------
 DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
     MacGenieAnimData* data = (MacGenieAnimData*)lpParam;
+    HHOOK guardHook = NULL;      // restore only, see RESTORE GUARD
+    ULONGLONG uncloakedAt = 0;
 
     // Matches the in-repo standalone genie mod (genie-minimize-animation.wh.cpp):
     // HIGHEST, not TIME_CRITICAL. A TIME_CRITICAL thread that never yields would
@@ -1673,7 +1767,9 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
     if (data->isRising) {
         // Reveal the real window the same way it was hidden.
         if (data->hiddenByCloak) {
+            guardHook = MacGenieGuardBegin(data->hRealWnd);
             MacGenieSetCloak(data->hRealWnd, FALSE);
+            uncloakedAt = GetTickCount64();
         } else {
             SetLayeredWindowAttributes(data->hRealWnd, 0, 255, LWA_ALPHA);
             if (!(data->originalExStyle & WS_EX_LAYERED)) {
@@ -1756,6 +1852,7 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         g_AnimActive.erase(data->hRealWnd);
     }
+    MacGenieGuardEnd(data->hRealWnd, guardHook, uncloakedAt);
     delete data;
     return 0;
 }
@@ -1771,6 +1868,8 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
 // -------------------------------------------------------------------------
 DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
     MacGenieAnimData* data = (MacGenieAnimData*)lpParam;
+    HHOOK guardHook = NULL;      // restore only, see RESTORE GUARD
+    ULONGLONG uncloakedAt = 0;
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     MacGenieOptOutOfPowerThrottling();
@@ -2198,7 +2297,9 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
     if (data->isRising) {
         // Reveal the real window the same way it was hidden.
         if (data->hiddenByCloak) {
+            guardHook = MacGenieGuardBegin(data->hRealWnd);
             MacGenieSetCloak(data->hRealWnd, FALSE);
+            uncloakedAt = GetTickCount64();
         } else {
             SetLayeredWindowAttributes(data->hRealWnd, 0, 255, LWA_ALPHA);
             if (!(data->originalExStyle & WS_EX_LAYERED)) {
@@ -2265,6 +2366,7 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         g_AnimActive.erase(data->hRealWnd);
     }
+    MacGenieGuardEnd(data->hRealWnd, guardHook, uncloakedAt);
     delete data;
     return 0;
 }
@@ -3021,6 +3123,19 @@ static void MacGenieFinishNativeHide(HWND hWnd, bool animated) {
     MacGenieSetDwmTransitions(hWnd, TRUE);
 }
 
+// Can a restore genie start now? Asked before the window is cloaked: a cloak that
+// is undone at once shows nothing, and the shell may answer its uncloak with a
+// minimize (see RESTORE GUARD) with no render thread around to refuse it.
+static bool MacGenieCanAnimateRestore(HWND hWnd) {
+    if (!g_openAnimation.load(std::memory_order_relaxed) ||
+        g_unloading.load(std::memory_order_relaxed) ||
+        !MacGenieShouldAnimate(hWnd) || MacGenieIsExcluded(hWnd)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_CacheMutex);
+    return g_AnimActive.count(hWnd) == 0;
+}
+
 BOOL WINAPI DestroyWindow_Hook(HWND hWnd) {
     // Chromium, Firefox and Electron windows destroy themselves directly after
     // their own close handling, without WM_CLOSE reaching DefWindowProcW. Animate
@@ -3052,6 +3167,7 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
     MacGenieClearCloseHandled(hWnd);
 
     if (nCmdShow == SW_MINIMIZE || nCmdShow == SW_SHOWMINIMIZED || nCmdShow == SW_SHOWMINNOACTIVE) {
+        MacGenieGuardLift(hWnd);
         if (MacGenieShouldAnimate(hWnd)) {
             MacGenieSetDwmTransitions(hWnd, FALSE);
             StartMacGenieAnim(hWnd, FALSE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE));
@@ -3060,7 +3176,7 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
     }
 
     if ((nCmdShow == SW_RESTORE || nCmdShow == SW_SHOWNORMAL) && IsIconic(hWnd)) {
-        if (g_openAnimation.load(std::memory_order_relaxed) && MacGenieShouldAnimate(hWnd)) {
+        if (MacGenieCanAnimateRestore(hWnd)) {
             MacGenieSetDwmTransitions(hWnd, FALSE);
             // Cloak (frame-level hide, no layered-surface rebuild flash) - MINE.
             MacGenieSetCloak(hWnd, TRUE);
@@ -3125,6 +3241,7 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
     if (Msg == WM_SYSCOMMAND) {
         UINT cmd = wParam & 0xFFF0;
         if (cmd == SC_MINIMIZE) {
+            MacGenieGuardLift(hWnd);
             // Our own deferred minimize (auto-hide path) re-enters here via
             // SendMessageTimeoutW - let it pass straight through, no recursion.
             if (GetPropW(hWnd, L"GenieBypass")) {
@@ -3181,9 +3298,7 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
             }
             return DefWindowProcW_Original(hWnd, Msg, wParam, lParam);
         }
-        else if (cmd == SC_RESTORE && IsIconic(hWnd) &&
-                 g_openAnimation.load(std::memory_order_relaxed) &&
-                 MacGenieShouldAnimate(hWnd)) {
+        else if (cmd == SC_RESTORE && IsIconic(hWnd) && MacGenieCanAnimateRestore(hWnd)) {
             MacGenieSetDwmTransitions(hWnd, FALSE);
             MacGenieSetCloak(hWnd, TRUE);
             LRESULT res = DefWindowProcW_Original(hWnd, Msg, wParam, lParam);
@@ -3198,6 +3313,7 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
 // SetWindowPlacement, or CloseWindow. Shared minimize kick-off for those paths (no
 // unhide handling - that lives on the SC_MINIMIZE path only).
 static void MacGenieTryMinimizeAnim(HWND hWnd) {
+    MacGenieGuardLift(hWnd);
     if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return;
     if (!MacGenieShouldAnimate(hWnd)) return;
     MacGenieSetDwmTransitions(hWnd, FALSE);
@@ -3318,6 +3434,9 @@ DWORD WINAPI MacGenieLaunchThread(LPVOID lpParam) {
 }
 
 BOOL Wh_ModInit() {
+    // Set when the mod is switched off and on again in a process that keeps the DLL
+    // mapped (see MacGenieGuardBegin).
+    g_unloading.store(false, std::memory_order_relaxed);
     MacGenieLoadSettings();
 
     // Direct2D factory for the genie renderer (Potassiumuncher's engine). Released
